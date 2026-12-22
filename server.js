@@ -10,6 +10,16 @@ const app = express();
 // Railway dynamically assigns a port. We catch it here.
 const PORT = process.env.PORT || 3000;
 
+// ==========================================
+// DAILY TRANSFER LIMITS (single source of truth)
+// EUR outgoing per day, per account tier. These mirror the tiers
+// advertised on the account upgrade screen (views/account.ejs).
+// ==========================================
+const DAILY_LIMITS = { Basic: 10000, Standard: 50000, Premium: 250000, VIP: 1000000 };
+function dailyLimitFor(tier) {
+    return DAILY_LIMITS[tier] || DAILY_LIMITS.Basic;
+}
+
 app.set('view engine', 'ejs');
 app.set('views', path.join(__dirname, 'views'));
 app.use(express.urlencoded({ extended: true }));
@@ -61,7 +71,6 @@ async function initDB() {
     }
     console.log("🗄️ Local Database Ready! (Portal Engine)");
 }
-initDB();
 
 // ==========================================
 // SECURITY MIDDLEWARE
@@ -137,10 +146,7 @@ async function getUserData(userId) {
     const txs = await db.all('SELECT * FROM transactions WHERE user_id = ? ORDER BY id DESC', [userId]);
     const formattedTxs = txs.map(tx => ({ name: tx.name, detail: tx.currency === 'EUR' ? 'Bank Transfer' : (tx.currency==='HISA' ? 'Internal Transfer' : 'Network Transfer'), direction: tx.direction, amountStr: tx.amount, date: tx.date, icon: tx.currency === 'EUR' || tx.currency === 'HISA' ? '💶' : (tx.currency === 'BTC' ? '₿' : '⟠'), status: tx.status }));
 
-    let dailyLimit = 1500000;
-    if (account && account.account_tier === 'Standard') dailyLimit = 150000;
-    if (account && account.account_tier === 'Premium') dailyLimit = 100000;
-    if (account && account.account_tier === 'VIP') dailyLimit = 1500000;
+    const dailyLimit = dailyLimitFor(account ? account.account_tier : null);
 
     return {
         username: user.username, userId: user.id, userStatus: user.status, profile: profile || {},
@@ -169,6 +175,16 @@ app.get('/account', requireAuth, async (req, res) => res.render('account', await
 app.get('/crypto', requireAuth, async (req, res) => res.render('Crypto', await getUserData(req.session.userId)));
 
 app.post('/account/upgrade', requireAuth, async (req, res) => { await db.run('UPDATE accounts SET tier_status = ?, requested_tier = ? WHERE user_id = ?', ['PENDING', req.body.tier, req.session.userId]); res.redirect('/account'); });
+
+app.post('/account/freeze', requireAuth, async (req, res) => {
+    const password = (req.body.password || '').replace(/\s/g, '');
+    const user = await db.get('SELECT password FROM users WHERE id = ?', [req.session.userId]);
+    if (user && await bcrypt.compare(password, user.password)) {
+        await db.run('UPDATE users SET status = ? WHERE id = ?', ['FROZEN', req.session.userId]);
+        return res.redirect('/support?msg=Account frozen. Outgoing transfers are now disabled.');
+    }
+    res.redirect('/support?error=Incorrect password. Your account was not frozen.');
+});
 app.get('/transfers', requireAuth, async (req, res) => res.render('transfers', await getUserData(req.session.userId)));
 app.get('/receive', requireAuth, async (req, res) => res.render('receive', await getUserData(req.session.userId)));
 
@@ -178,14 +194,19 @@ app.get('/send', requireAuth, async (req, res) => {
     res.render('send', data);
 });
 
-app.get('/support', requireAuth, async (req, res) => res.render('support', await getUserData(req.session.userId)));
+app.get('/support', requireAuth, async (req, res) => {
+    const data = await getUserData(req.session.userId);
+    data.msg = req.query.msg || null;
+    data.error = req.query.error || null;
+    res.render('support', data);
+});
 app.get('/hisa', requireAuth, async (req, res) => res.render('hisa', await getUserData(req.session.userId)));
 app.post('/hisa/activate', requireAuth, async (req, res) => { await db.run('UPDATE accounts SET hisa_status = ? WHERE user_id = ?', ['PENDING', req.session.userId]); res.redirect('/hisa'); });
 
 app.post('/transfer/internal', requireAuth, async (req, res) => {
     const userId = req.session.userId;
     const userCheck = await db.get('SELECT status FROM users WHERE id = ?', [userId]);
-    if (userCheck.status === 'SUSPENDED' || userCheck.status === 'PENDING') return res.redirect('/hisa');
+    if (userCheck.status === 'SUSPENDED' || userCheck.status === 'PENDING' || userCheck.status === 'FROZEN') return res.redirect('/hisa');
 
     const { amount, from_account, to_account } = req.body;
     const numAmount = parseFloat(amount);
@@ -233,7 +254,7 @@ app.post('/profile/password', requireAuth, async (req, res) => {
 app.post('/send', requireAuth, async (req, res) => {
     const userId = req.session.userId;
     const userCheck = await db.get('SELECT status FROM users WHERE id = ?', [userId]);
-    if (userCheck.status === 'SUSPENDED' || userCheck.status === 'PENDING') return res.redirect('/send');
+    if (userCheck.status === 'SUSPENDED' || userCheck.status === 'PENDING' || userCheck.status === 'FROZEN') return res.redirect('/send');
 
     const { amount, recipient_name, crypto_address, currency_type } = req.body;
     const account = await db.get('SELECT * FROM accounts WHERE user_id = ?', [userId]);
@@ -244,10 +265,7 @@ app.post('/send', requireAuth, async (req, res) => {
         return res.redirect('/send?error=Please enter a valid amount.');
     }
 
-    let dailyLimit = 1500000;
-    if (account.account_tier === 'Standard') dailyLimit = 50000;
-    if (account.account_tier === 'Premium') dailyLimit = 100000;
-    if (account.account_tier === 'VIP') dailyLimit = 1550000;
+    const dailyLimit = dailyLimitFor(account.account_tier);
 
     const todaysTxs = await db.all('SELECT raw_amount FROM transactions WHERE user_id = ? AND date = ? AND direction = ? AND currency = ? AND status != ?', [userId, today, 'OUTGOING', 'EUR', 'DECLINED']);
     let sentToday = 0;
@@ -414,13 +432,23 @@ app.post('/admin/user/:id/delete', requireAdmin, async (req, res) => {
     res.redirect('/admin/users');
 });
 
-app.get('/admin/comms', requireAdmin, async (req, res) => { res.render('admin-comms', { users: await db.all(`SELECT u.id, u.username, (SELECT content FROM messages WHERE user_id = u.id ORDER BY id DESC LIMIT 1) as last_msg FROM users u WHERE u.is_admin = 0`) }); });
+app.get('/admin/comms', requireAdmin, async (req, res) => { res.render('admin-comms', { users: await db.all(`SELECT u.id, u.username, (SELECT content FROM messages WHERE user_id = u.id ORDER BY id DESC LIMIT 1) as last_msg, (SELECT MAX(id) FROM messages WHERE user_id = u.id) as last_msg_id FROM users u WHERE u.is_admin = 0 ORDER BY (last_msg_id IS NULL), last_msg_id DESC`) }); });
 app.get('/admin/api/chat/:userId', requireAdmin, async (req, res) => { res.json(await db.all('SELECT * FROM messages WHERE user_id = ? ORDER BY id ASC', [req.params.userId])); });
 app.post('/admin/api/chat/:userId', requireAdmin, async (req, res) => { if (req.body.content.trim()) await db.run('INSERT INTO messages (user_id, sender, content) VALUES (?, ?, ?)', [req.params.userId, 'admin', req.body.content]); res.json({ success: true }); });
 
 // ==========================================
 // START SERVER (Strict IPv4 Binding for Railway)
 // ==========================================
-app.listen(PORT, '0.0.0.0', () => {
-    console.log(`🚀 SERVER LIVE on port ${PORT}`);
-});
+// Initialize the database first, then start accepting requests. This avoids a
+// startup race where early requests (e.g. the first registration) could hit an
+// uninitialized DB or run before the master admin row is created.
+initDB()
+    .then(() => {
+        app.listen(PORT, '0.0.0.0', () => {
+            console.log(`🚀 SERVER LIVE on port ${PORT}`);
+        });
+    })
+    .catch((err) => {
+        console.error("❌ Failed to initialize database:", err);
+        process.exit(1);
+    });

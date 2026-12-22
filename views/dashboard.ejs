@@ -113,7 +113,7 @@
 
     <div style="margin-top: 20px; margin-bottom: 40px; text-align: center;">
       <div style="font-size: 14px; font-weight: 600; color: var(--mob-text-muted);">Total Balance · EUR</div>
-      <div style="font-size: 56px; font-weight: 800; letter-spacing: -1px; margin-bottom: 16px; color: var(--mob-text);">
+      <div style="font-size: clamp(30px, 9vw, 56px); font-weight: 800; letter-spacing: -1px; line-height: 1.1; margin-bottom: 16px; color: var(--mob-text); overflow-wrap: anywhere; padding: 0 12px;">
         €<%= typeof fiatBalance !== 'undefined' ? fiatBalance.toLocaleString('en-US', {minimumFractionDigits: 2}) : '0.00' %>
       </div>
       <button style="background: var(--mob-primary-dim); color: var(--mob-primary); border: none; padding: 10px 24px; border-radius: 20px; font-weight: 700; font-size: 14px; cursor: pointer;">Active Accounts</button>

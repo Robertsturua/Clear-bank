@@ -92,7 +92,7 @@
     .chat-messages { flex: 1; padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; background: var(--mob-bg); }
     
     /* Dynamically Aligned Chat Bubbles */
-    .chat-bubble { padding: 12px 16px; border-radius: 16px; max-width: 85%; font-size: 14px; line-height: 1.5; box-shadow: var(--mob-shadow-sm); width: fit-content; word-wrap: break-word; }
+    .chat-bubble { padding: 12px 16px; border-radius: 16px; max-width: 85%; font-size: 14px; line-height: 1.5; box-shadow: var(--mob-shadow-sm); width: fit-content; word-wrap: break-word; white-space: pre-wrap; }
     .chat-bubble.admin { background: white; border: 1px solid var(--mob-border); color: var(--mob-text); border-bottom-left-radius: 4px; align-self: flex-start; }
     .chat-bubble.user { background: var(--mob-primary); color: white; border: none; border-bottom-right-radius: 4px; align-self: flex-end; }
 
@@ -390,6 +390,11 @@
     let chatInterval;
     let lastUserMsgCount = 0;
 
+    // Escape content before inserting as HTML (prevents markup injection)
+    function esc(s) {
+      return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
     async function loadUserMessages() {
       try {
         const res = await fetch('/api/chat');
@@ -412,7 +417,8 @@
         `;
 
         msgs.forEach(m => {
-          html += `<div class="chat-bubble ${m.sender}">${m.content}</div>`;
+          const cls = m.sender === 'admin' ? 'admin' : 'user';
+          html += `<div class="chat-bubble ${cls}">${esc(m.content)}</div>`;
         });
         
         box.innerHTML = html;
@@ -431,7 +437,7 @@
       
       // Optimistic UI update
       const box = document.getElementById('userChatBox');
-      box.innerHTML += `<div class="chat-bubble user">${text}</div>`;
+      box.innerHTML += `<div class="chat-bubble user">${esc(text)}</div>`;
       box.scrollTop = box.scrollHeight;
       lastUserMsgCount++; 
 
