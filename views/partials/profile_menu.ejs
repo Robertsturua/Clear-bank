@@ -53,6 +53,49 @@
   .ptr-icon-wrapper svg { transition: transform 0.1s linear; width: 22px; height: 22px; }
   .ptr-loading .ptr-icon-wrapper svg { animation: ptr-spin 1s linear infinite; }
   @keyframes ptr-spin { 100% { transform: rotate(360deg); } }
+
+  /* ========================================================
+     NOTIFICATIONS BELL + MESSAGE BADGE (injected into header)
+     ======================================================== */
+  .nbx-actions { display: flex; align-items: center; gap: 10px; }
+  .nbx-icon-btn {
+    position: relative; width: 40px; height: 40px; border-radius: 50%;
+    border: 1px solid var(--mob-border); background: var(--mob-surface); color: var(--mob-text);
+    display: flex; align-items: center; justify-content: center; cursor: pointer;
+    box-shadow: var(--mob-shadow-sm); flex-shrink: 0; padding: 0; transition: transform 0.2s;
+  }
+  .nbx-icon-btn:active { transform: scale(0.92); }
+  .nbx-icon-btn svg { width: 20px; height: 20px; stroke-width: 2px; }
+  .nbx-badge {
+    position: absolute; top: -5px; right: -5px; min-width: 18px; height: 18px; padding: 0 5px;
+    border-radius: 9px; background: #ef4444; color: #fff; font-size: 11px; font-weight: 800;
+    line-height: 18px; text-align: center; box-shadow: 0 0 0 2px var(--mob-bg); display: none;
+  }
+  .nbx-badge.show { display: block; }
+
+  .nbx-overlay { position: fixed; inset: 0; background: rgba(5,16,36,0.6); z-index: 4000; display: none; opacity: 0; transition: opacity 0.3s; }
+  .nbx-overlay.open { display: block; opacity: 1; }
+  .nbx-sheet {
+    position: fixed; bottom: 0; left: 0; right: 0; max-height: 75vh; background: var(--mob-bg);
+    border-radius: 24px 24px 0 0; z-index: 4001; transform: translateY(100%);
+    transition: transform 0.35s cubic-bezier(0.16,1,0.3,1); display: flex; flex-direction: column;
+    padding-bottom: max(16px, env(safe-area-inset-bottom));
+  }
+  .nbx-sheet.open { transform: translateY(0); }
+  @media (min-width: 768px) { .nbx-sheet, .nbx-overlay { max-width: 480px; margin: 0 auto; left: 0; right: 0; } }
+  .nbx-sheet-header { display: flex; align-items: center; justify-content: space-between; padding: 20px 20px 12px; }
+  .nbx-sheet-header h2 { margin: 0; font-size: 20px; font-weight: 800; color: var(--mob-text); letter-spacing: -0.5px; }
+  .nbx-sheet-close { width: 32px; height: 32px; border-radius: 50%; border: 1px solid var(--mob-border); background: var(--mob-surface); display: flex; align-items: center; justify-content: center; cursor: pointer; color: var(--mob-text); }
+  .nbx-list { overflow-y: auto; padding: 0 16px 16px; }
+  .nbx-item { display: flex; gap: 14px; align-items: flex-start; background: var(--mob-surface); border: 1px solid var(--mob-border); border-radius: 16px; padding: 14px; margin-bottom: 10px; box-shadow: var(--mob-shadow-sm); position: relative; }
+  .nbx-item.unread { border-color: var(--mob-primary); background: var(--mob-primary-dim); }
+  .nbx-item-ic { width: 40px; height: 40px; border-radius: 50%; flex-shrink: 0; display: flex; align-items: center; justify-content: center; background: var(--mob-bg); color: var(--mob-primary); }
+  .nbx-item-ic svg { width: 20px; height: 20px; }
+  .nbx-item-body { flex: 1; min-width: 0; }
+  .nbx-item-body h4 { margin: 0 0 3px; font-size: 14px; font-weight: 700; color: var(--mob-text); }
+  .nbx-item-body p { margin: 0; font-size: 13px; color: var(--mob-text-muted); line-height: 1.4; word-break: break-word; white-space: pre-wrap; }
+  .nbx-dot { position: absolute; top: 14px; right: 14px; width: 8px; height: 8px; border-radius: 50%; background: #ef4444; }
+  .nbx-empty { text-align: center; color: var(--mob-text-muted); font-size: 14px; padding: 40px 0; }
 </style>
 
 <div id="profileMenu" class="mob-profile-menu">
@@ -96,6 +139,18 @@
         </form>
       </div>
     </div>
+  </div>
+</div>
+
+<!-- Notifications panel (shared across all app pages) -->
+<div class="nbx-overlay" id="nbxOverlay" onclick="closeNotifications()"></div>
+<div class="nbx-sheet" id="nbxSheet">
+  <div class="nbx-sheet-header">
+    <h2>Notifications</h2>
+    <button class="nbx-sheet-close" type="button" onclick="closeNotifications()"><i data-lucide="x" style="width:16px;"></i></button>
+  </div>
+  <div class="nbx-list" id="nbxList">
+    <div class="nbx-empty">Loading…</div>
   </div>
 </div>
 
@@ -193,4 +248,109 @@
       }
     });
   });
+
+  // ========================================================
+  // NOTIFICATIONS BELL + MESSAGE BADGE
+  // ========================================================
+  (function () {
+    function escN(s) {
+      return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+        return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+      });
+    }
+
+    var nbx = { items: [], unread: 0, unreadMessages: 0, open: false };
+
+    function setBadge(id, count) {
+      var b = document.getElementById(id);
+      if (!b) return;
+      if (count > 0) { b.textContent = '+' + (count > 99 ? '99' : count); b.classList.add('show'); }
+      else { b.classList.remove('show'); }
+    }
+    function updateBadges() {
+      setBadge('nbxMsgBadge', nbx.unreadMessages);
+      setBadge('nbxBellBadge', nbx.unread);
+    }
+
+    function renderItem(it) {
+      var icon, title, bodyHtml;
+      if (it.type === 'message') {
+        icon = 'message-circle'; title = 'Clear.Bank Support'; bodyHtml = escN(it.text);
+      } else {
+        var p = (it.extra || '').split('|');           // direction|currency|amount|status
+        var dir = p[0] || '', amount = p[2] || '', status = p[3] || '';
+        var statusNice = status ? status.charAt(0) + status.slice(1).toLowerCase() : '';
+        if (dir === 'INCOMING') { icon = 'arrow-down-left'; title = 'Money received'; }
+        else { icon = 'arrow-up-right'; title = 'Payment sent'; }
+        bodyHtml = (it.text ? escN(it.text) + ' — ' : '') + escN(amount) + (statusNice ? ' · ' + escN(statusNice) : '');
+      }
+      return '<div class="nbx-item ' + (it.unread ? 'unread' : '') + '">' +
+        '<div class="nbx-item-ic"><i data-lucide="' + icon + '"></i></div>' +
+        '<div class="nbx-item-body"><h4>' + escN(title) + '</h4><p>' + bodyHtml + '</p></div>' +
+        (it.unread ? '<span class="nbx-dot"></span>' : '') + '</div>';
+    }
+
+    function renderList() {
+      var list = document.getElementById('nbxList');
+      if (!list) return;
+      if (!nbx.items.length) { list.innerHTML = '<div class="nbx-empty">You have no notifications yet.</div>'; return; }
+      list.innerHTML = nbx.items.map(renderItem).join('');
+      if (typeof lucide !== 'undefined') lucide.createIcons();
+    }
+
+    async function fetchNotifications() {
+      try {
+        var r = await fetch('/api/notifications');
+        if (!r.ok) return;
+        var d = await r.json();
+        nbx.items = d.items || []; nbx.unread = d.unread || 0; nbx.unreadMessages = d.unreadMessages || 0;
+        updateBadges();
+        if (nbx.open) renderList();
+      } catch (e) { /* ignore transient errors */ }
+    }
+
+    window.openNotifications = function () {
+      nbx.open = true;
+      renderList();
+      document.getElementById('nbxOverlay').classList.add('open');
+      setTimeout(function () { document.getElementById('nbxSheet').classList.add('open'); }, 10);
+      fetch('/api/notifications/seen', { method: 'POST' })
+        .then(function () { nbx.unread = 0; updateBadges(); });
+    };
+    window.closeNotifications = function () {
+      nbx.open = false;
+      document.getElementById('nbxSheet').classList.remove('open');
+      setTimeout(function () { document.getElementById('nbxOverlay').classList.remove('open'); }, 300);
+    };
+
+    // Mark support chat as read (clears the message bubble badge)
+    window.markChatRead = function () {
+      fetch('/api/chat/read', { method: 'POST' })
+        .then(function () { nbx.unreadMessages = 0; updateBadges(); });
+    };
+
+    // Open the live chat if it exists on this page, otherwise go to Support and open it there
+    window.openMessages = function () {
+      if (typeof window.openChatModal === 'function') { window.openChatModal(); window.markChatRead(); }
+      else { window.location.href = '/support?chat=1'; }
+    };
+
+    document.addEventListener('DOMContentLoaded', function () {
+      var avatar = document.querySelector('.mob-avatar-mini');
+      if (avatar && !document.getElementById('nbxActions')) {
+        var wrap = document.createElement('div');
+        wrap.id = 'nbxActions';
+        wrap.className = 'nbx-actions';
+        wrap.innerHTML =
+          '<button type="button" class="nbx-icon-btn" aria-label="Messages" onclick="openMessages()">' +
+            '<i data-lucide="message-circle"></i><span class="nbx-badge" id="nbxMsgBadge"></span></button>' +
+          '<button type="button" class="nbx-icon-btn" aria-label="Notifications" onclick="openNotifications()">' +
+            '<i data-lucide="bell"></i><span class="nbx-badge" id="nbxBellBadge"></span></button>';
+        avatar.parentNode.insertBefore(wrap, avatar);
+        if (typeof lucide !== 'undefined') lucide.createIcons();
+      }
+      fetchNotifications();
+      setInterval(fetchNotifications, 12000);
+    });
+  })();
 </script>

@@ -52,7 +52,7 @@ async function initDB() {
             fiat_cents INTEGER DEFAULT 0, btc_sats INTEGER DEFAULT 0, eth_sats INTEGER DEFAULT 0, hisa_cents INTEGER DEFAULT 0,
             btc_status TEXT DEFAULT 'INACTIVE', eth_status TEXT DEFAULT 'INACTIVE', hisa_status TEXT DEFAULT 'INACTIVE'
         );
-        CREATE TABLE IF NOT EXISTS transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, name TEXT, direction TEXT, currency TEXT, amount TEXT, raw_amount REAL, status TEXT, date TEXT);
+        CREATE TABLE IF NOT EXISTS transactions (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, name TEXT, direction TEXT, currency TEXT, amount TEXT, raw_amount REAL, status TEXT, date TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, sender TEXT, content TEXT, timestamp DATETIME DEFAULT CURRENT_TIMESTAMP);
     `);
 
@@ -62,6 +62,10 @@ async function initDB() {
     try { await db.exec("ALTER TABLE accounts ADD COLUMN account_tier TEXT DEFAULT 'Basic'"); } catch (e) {}
     try { await db.exec("ALTER TABLE accounts ADD COLUMN tier_status TEXT DEFAULT 'ACTIVE'"); } catch (e) {}
     try { await db.exec("ALTER TABLE accounts ADD COLUMN requested_tier TEXT DEFAULT ''"); } catch (e) {}
+    // Read-state tracking for the user message badge and notifications bell
+    try { await db.exec("ALTER TABLE users ADD COLUMN last_read_msg_id INTEGER DEFAULT 0"); } catch (e) {}
+    try { await db.exec("ALTER TABLE users ADD COLUMN last_seen_notif TEXT DEFAULT ''"); } catch (e) {}
+    try { await db.exec("ALTER TABLE transactions ADD COLUMN created_at TEXT"); } catch (e) {}
 
     const adminExists = await db.get('SELECT * FROM users WHERE username = ?', ['admin']);
     if (!adminExists) {
@@ -217,10 +221,10 @@ app.post('/transfer/internal', requireAuth, async (req, res) => {
     if (cents > 0) {
         if (from_account === 'main' && to_account === 'hisa' && account.fiat_cents >= cents && account.hisa_status === 'ACTIVE') {
             await db.run('UPDATE accounts SET fiat_cents = fiat_cents - ?, hisa_cents = hisa_cents + ? WHERE user_id = ?', [cents, cents, userId]);
-            await db.run('INSERT INTO transactions (user_id, name, direction, currency, amount, raw_amount, status, date) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [userId, 'Transfer to Savings', 'OUTGOING', 'HISA', `${numAmount.toLocaleString('en-US', {minimumFractionDigits: 2})} EUR`, numAmount, 'COMPLETED', today]);
+            await db.run('INSERT INTO transactions (user_id, name, direction, currency, amount, raw_amount, status, date, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)', [userId, 'Transfer to Savings', 'OUTGOING', 'HISA', `${numAmount.toLocaleString('en-US', {minimumFractionDigits: 2})} EUR`, numAmount, 'COMPLETED', today]);
         } else if (from_account === 'hisa' && to_account === 'main' && account.hisa_cents >= cents) {
             await db.run('UPDATE accounts SET hisa_cents = hisa_cents - ?, fiat_cents = fiat_cents + ? WHERE user_id = ?', [cents, cents, userId]);
-            await db.run('INSERT INTO transactions (user_id, name, direction, currency, amount, raw_amount, status, date) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [userId, 'Transfer from Savings', 'INCOMING', 'HISA', `${numAmount.toLocaleString('en-US', {minimumFractionDigits: 2})} EUR`, numAmount, 'COMPLETED', today]);
+            await db.run('INSERT INTO transactions (user_id, name, direction, currency, amount, raw_amount, status, date, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)', [userId, 'Transfer from Savings', 'INCOMING', 'HISA', `${numAmount.toLocaleString('en-US', {minimumFractionDigits: 2})} EUR`, numAmount, 'COMPLETED', today]);
         }
     }
     res.redirect('/hisa');
@@ -229,6 +233,63 @@ app.post('/transfer/internal', requireAuth, async (req, res) => {
 app.get('/api/chat', requireAuth, async (req, res) => { res.json(await db.all('SELECT * FROM messages WHERE user_id = ? ORDER BY id ASC', [req.session.userId])); });
 app.post('/api/chat', requireAuth, async (req, res) => {
     if (req.body.content.trim()) await db.run('INSERT INTO messages (user_id, sender, content) VALUES (?, ?, ?)', [req.session.userId, 'user', req.body.content]);
+    res.json({ success: true });
+});
+
+// ==========================================
+// NOTIFICATIONS + MESSAGE BADGE
+// ==========================================
+// Builds the notification feed (support replies + account activity) and the
+// two unread counts: unreadMessages drives the header message bubble, unread
+// drives the bell. Read-state is tracked per user in the users table.
+async function buildNotifications(userId) {
+    const user = await db.get('SELECT last_read_msg_id, last_seen_notif FROM users WHERE id = ?', [userId]);
+    const lastRead = (user && user.last_read_msg_id) ? user.last_read_msg_id : 0;
+    const lastSeen = (user && user.last_seen_notif) ? user.last_seen_notif : '';
+
+    const rows = await db.all(
+        `SELECT * FROM (
+             SELECT 'message' AS type, id AS ref_id, content AS text, '' AS extra, timestamp AS ts
+               FROM messages WHERE user_id = ? AND sender = 'admin'
+             UNION ALL
+             SELECT 'tx' AS type, id AS ref_id, name AS text,
+                    (direction || '|' || currency || '|' || amount || '|' || status) AS extra, created_at AS ts
+               FROM transactions WHERE user_id = ?
+         )
+         ORDER BY (ts IS NULL), ts DESC
+         LIMIT 30`,
+        [userId, userId]
+    );
+
+    const items = rows.map(r => ({
+        type: r.type, text: r.text, extra: r.extra, ts: r.ts,
+        unread: !!(r.ts && r.ts > lastSeen)
+    }));
+    const unread = items.filter(i => i.unread).length;
+
+    const um = await db.get("SELECT COUNT(*) AS c FROM messages WHERE user_id = ? AND sender = 'admin' AND id > ?", [userId, lastRead]);
+    return { items, unread, unreadMessages: um.c };
+}
+
+app.get('/api/notifications', requireAuth, async (req, res) => {
+    try {
+        res.json(await buildNotifications(req.session.userId));
+    } catch (e) {
+        console.error('notifications error:', e.message);
+        res.json({ items: [], unread: 0, unreadMessages: 0 });
+    }
+});
+
+// Mark the notifications bell as seen (clears the bell badge)
+app.post('/api/notifications/seen', requireAuth, async (req, res) => {
+    await db.run("UPDATE users SET last_seen_notif = datetime('now') WHERE id = ?", [req.session.userId]);
+    res.json({ success: true });
+});
+
+// Mark support messages as read (clears the message bubble badge)
+app.post('/api/chat/read', requireAuth, async (req, res) => {
+    const row = await db.get('SELECT MAX(id) AS maxId FROM messages WHERE user_id = ?', [req.session.userId]);
+    await db.run('UPDATE users SET last_read_msg_id = ? WHERE id = ?', [row.maxId || 0, req.session.userId]);
     res.json({ success: true });
 });
 
@@ -275,20 +336,20 @@ app.post('/send', requireAuth, async (req, res) => {
         const sats = Math.round(numAmount * 100000000);
         if (account.btc_sats < sats) return res.redirect('/send?error=Insufficient Bitcoin balance for this transfer.');
         await db.run('UPDATE accounts SET btc_sats = btc_sats - ? WHERE user_id = ?', [sats, userId]);
-        await db.run('INSERT INTO transactions (user_id, name, direction, currency, amount, raw_amount, status, date) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [userId, 'Network Transfer', 'OUTGOING', 'BTC', `${numAmount} BTC`, numAmount, 'PENDING', today]);
+        await db.run('INSERT INTO transactions (user_id, name, direction, currency, amount, raw_amount, status, date, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)', [userId, 'Network Transfer', 'OUTGOING', 'BTC', `${numAmount} BTC`, numAmount, 'PENDING', today]);
         
     } else if (currency_type === 'eth' && account.eth_status === 'ACTIVE') {
         const sats = Math.round(numAmount * 100000000);
         if (account.eth_sats < sats) return res.redirect('/send?error=Insufficient Ethereum balance for this transfer.');
         await db.run('UPDATE accounts SET eth_sats = eth_sats - ? WHERE user_id = ?', [sats, userId]);
-        await db.run('INSERT INTO transactions (user_id, name, direction, currency, amount, raw_amount, status, date) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [userId, 'Network Transfer', 'OUTGOING', 'ETH', `${numAmount} ETH`, numAmount, 'PENDING', today]);
+        await db.run('INSERT INTO transactions (user_id, name, direction, currency, amount, raw_amount, status, date, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)', [userId, 'Network Transfer', 'OUTGOING', 'ETH', `${numAmount} ETH`, numAmount, 'PENDING', today]);
         
     } else if (currency_type === 'eur') {
         const cents = Math.round(numAmount * 100);
         if (account.fiat_cents < cents) return res.redirect('/send?error=Insufficient EUR balance for this transfer.');
         if ((sentToday + numAmount) > dailyLimit) return res.redirect(`/send?error=Daily transfer limit of €${dailyLimit.toLocaleString()} exceeded. Please request a tier upgrade.`);
         await db.run('UPDATE accounts SET fiat_cents = fiat_cents - ? WHERE user_id = ?', [cents, userId]);
-        await db.run('INSERT INTO transactions (user_id, name, direction, currency, amount, raw_amount, status, date) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [userId, recipient_name || 'Bank Transfer', 'OUTGOING', 'EUR', `${numAmount.toLocaleString('en-US', {minimumFractionDigits: 2})} EUR`, numAmount, 'PENDING', today]);
+        await db.run('INSERT INTO transactions (user_id, name, direction, currency, amount, raw_amount, status, date, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)', [userId, recipient_name || 'Bank Transfer', 'OUTGOING', 'EUR', `${numAmount.toLocaleString('en-US', {minimumFractionDigits: 2})} EUR`, numAmount, 'PENDING', today]);
     }
     res.redirect('/transfers');
 });
@@ -369,7 +430,7 @@ app.post('/admin/user/:id/inject', requireAdmin, async (req, res) => {
     if (currency === 'EUR') amountStr = `${numAmount.toLocaleString('en-US', {minimumFractionDigits: 2})} EUR`;
     else if (currency === 'BTC') amountStr = `${numAmount} BTC`;
     else if (currency === 'ETH') amountStr = `${numAmount} ETH`;
-    await db.run('INSERT INTO transactions (user_id, name, direction, currency, amount, raw_amount, status, date) VALUES (?, ?, ?, ?, ?, ?, ?, ?)', [req.params.id, txName, 'INCOMING', currency, amountStr, numAmount, 'PENDING', today]);
+    await db.run('INSERT INTO transactions (user_id, name, direction, currency, amount, raw_amount, status, date, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)', [req.params.id, txName, 'INCOMING', currency, amountStr, numAmount, 'PENDING', today]);
     res.redirect(`/admin/user/${req.params.id}`);
 });
 

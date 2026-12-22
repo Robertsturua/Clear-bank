@@ -333,6 +333,7 @@
     document.addEventListener('DOMContentLoaded', () => {
       <% if (typeof msg !== 'undefined' && msg) { %> showToast('<%= msg %>'); <% } %>
       <% if (typeof error !== 'undefined' && error) { %> showToast('<%= error %>', true); <% } %>
+      if (new URLSearchParams(location.search).get('chat') === '1') openChatModal();
     });
 
     async function copyToClipboard(text, btnElement) {
@@ -453,6 +454,7 @@
       setTimeout(() => document.getElementById('chatSheet').classList.add('open'), 10);
       loadUserMessages();
       chatInterval = setInterval(loadUserMessages, 3000);
+      if (typeof markChatRead === 'function') markChatRead(); // clear the unread message badge
     }
     
     function closeChatModal() {
