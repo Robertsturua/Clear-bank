@@ -113,11 +113,14 @@ body {
 }
 
 .mob-balance-amount {
-  font-size: clamp(40px, 10vw, 56px); /* Responsive font scaling */
+  font-size: clamp(28px, 9vw, 56px); /* Responsive font scaling */
   font-weight: 800;
-  letter-spacing: -2px;
+  letter-spacing: -1.5px;
+  line-height: 1.05;
   margin-bottom: 12px;
   color: var(--mob-text);
+  overflow-wrap: anywhere; /* keep long balances from overflowing the screen */
+  padding: 0 12px;
 }
 
 .mob-pill-btn {
